@@ -5,7 +5,7 @@ const headers={'Content-Type':'application/json',Accept:'application/json, text/
 function request(id:number,method:string,params={}){return new Request('https://example.test/mcp',{method:'POST',headers,body:JSON.stringify({jsonrpc:'2.0',id,method,params})});}
 const context={env:{DB:{prepare(){return{async first(){return null;},bind(){return this;},async run(){return{meta:{changes:1}};}}}}},clientId:'test'} as any;
 test('stateless MCP discovery and selected-tool dispatch retain all schemas and request identity',async()=>{
- const first=await handleMcp(request(1,'tools/list'),context);const one=await first.json();assert.equal(one.result.tools.length,14);
+ const first=await handleMcp(request(1,'tools/list'),context);const one=await first.json();assert.equal(one.result.tools.length,16);
  const second=await handleMcp(request(2,'tools/list'),context);const two=await second.json();assert.equal(two.id,2);assert.deepEqual(one.result,two.result);
  const response=await handleMcp(request(3,'tools/call',{name:'apple_music_status',arguments:{}}),context);const call=await response.json();assert.equal(call.id,3);assert.equal(call.result.isError,undefined);const result=JSON.parse(call.result.content[0].text);assert.equal(result.connected,false);
 });

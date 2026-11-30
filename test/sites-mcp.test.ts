@@ -29,6 +29,6 @@ test("Sites MCP initializes and discovers tools across independent stateless req
   const initialized = await call("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1.0" } });
   assert.ok(initialized.result.capabilities.tools);
   const discovery = await call("tools/list");
-  assert.equal(discovery.result.tools.length, 14);
+  assert.equal(discovery.result.tools.length, 16);
   assert.ok(discovery.result.tools.some((t: any) => t.name === "apple_music_analytics_status"));
 });

@@ -1,10 +1,10 @@
 # Connect MCP clients
 
-Deploy your own Cloudflare Worker and authorize Apple Music using the [README](../README.md#part-2-deploy-to-cloudflare). These examples contain placeholders only. Each client must support remote Streamable HTTP MCP, and every approved client receives all 14 tools for the one connected account.
+Deploy your own Cloudflare Worker and authorize Apple Music using the [README](../README.md#part-2-deploy-to-cloudflare). These examples contain placeholders only. Each client must support remote Streamable HTTP MCP, and every approved client receives all 16 tools for the one connected account.
 
 ## Standard bearer connection
 
-Use your own origin plus `/mcp`, with `Authorization: Bearer <MCP_API_KEY>`. Clients may call the field API key, token, or custom headers. If a client offers OAuth by default, explicitly choose bearer/API-key mode when using this option. A valid connection should initialize, discover 14 tools, and call `apple_music_status` successfully.
+Use your own origin plus `/mcp`, with `Authorization: Bearer <MCP_API_KEY>`. Clients may call the field API key, token, or custom headers. If a client offers OAuth by default, explicitly choose bearer/API-key mode when using this option. A valid connection should initialize, discover 16 tools, and call `apple_music_status` successfully.
 
 The SHA-256 capability token is also accepted as a bearer value at `/mcp`; it grants the same access as its URL. This is useful for credential vaults that replace secret placeholders in headers but cannot replace them in URL paths. Do not hash an already-derived capability token again.
 
@@ -26,7 +26,7 @@ To invalidate the capability, rotate its source key and update the relevant clie
 
 Poke distinguishes a **Kitchen integration template** from a **personal connected integration**. Testing or saving a template alone does not connect the personal assistant.
 
-For a template, use the complete capability URL with auth type None and run its connection test. Confirm that it discovers 14 tools. For the personal account, use Poke's supported remote MCP connection flow, or its documented CLI:
+For a template, use the complete capability URL with auth type None and run its connection test. Confirm that it discovers 16 tools. For the personal account, use Poke's supported remote MCP connection flow, or its documented CLI:
 
 ```sh
 npx poke@latest login
@@ -46,7 +46,7 @@ Use a client's built-in **custom remote MCP** flow where available. For a genera
 - Send `Content-Type: application/json` and `Accept: application/json, text/event-stream`.
 - Use the raw `MCP_API_KEY`, or the derived capability token when that is the existing shared credential. Do not send the whole URL as an API key.
 - Preserve MCP request IDs, negotiate the protocol, and read results and errors accurately.
-- Discover all 14 tools and verify `apple_music_status` and `apple_music_analytics_status` before reporting success.
+- Discover all 16 tools and verify `apple_music_status` and `apple_music_analytics_status` before reporting success.
 
 A vault placeholder appearing in a path is not necessarily substituted with the real secret. Prefer header authentication when the vault supports only header substitution. Respect any direct owner authorization the receiving client requires. Never present yourself as the owner when acting on their behalf.
 

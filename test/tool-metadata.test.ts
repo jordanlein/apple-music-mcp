@@ -5,8 +5,8 @@ import test from "node:test";
 const source = readFileSync(new URL("../src/mcp.ts", import.meta.url), "utf8");
 const registrations = source.split("server.registerTool(").slice(1);
 
-test("all 14 tools publish titles, use guidance, and safety annotations", () => {
-  assert.equal(registrations.length, 14);
+test("all 16 tools publish titles, use guidance, and safety annotations", () => {
+  assert.equal(registrations.length, 16);
   for (const registration of registrations) {
     const config = registration.slice(0, registration.indexOf("async"));
     assert.match(config, /title:\s*"[^"]+"/);

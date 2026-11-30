@@ -37,6 +37,8 @@ Small deployments can fit free allowances, but free service is not unlimited and
 
 Migration imports/exports and validation scans add one-time usage. Preserve all listening data and required historical evidence; estimate import/index writes before a large migration. The `migration_archive` table can hold checksummed compressed diagnostic snapshots. It is not populated automatically for an ordinary fresh installation. Multiple archive snapshots may overlap, so summed archive row counts are not unique record counts.
 
+Period comparison and rediscovery each execute one read-only D1 statement using the indexed observation date. They perform aggregation in D1, return up to 25 items, and skip Apple API calls and collector refreshes. Comparison scans up to 5,001 active events per period. Rediscovery scans up to 10,001 active events from source start through the end of the quiet period. The extra event detects an oversized request and returns a narrower-range error before presenting any results. These are input-row bounds; inspect D1 query metrics for billed rows and Worker analytics for CPU.
+
 ## Playlist write outcomes
 
 GETs use bounded timeouts/retries for transient failures. POST writes have a longer timeout and **one attempt**. A dropped connection cannot prove whether Apple accepted a write. Inspect `writeOutcome`, `doNotRetry`, `verifiedAdded`, and `pendingVerification`; do not treat unknown or propagation-pending results as confirmed failure and blindly repeat them.

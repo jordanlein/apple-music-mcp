@@ -5,6 +5,7 @@ import { AppleMusicApi, hasAppleCredentials } from "./apple";
 import { compactResource, compactResources, jsonText } from "./format";
 import { audit, appleTokenStatus } from "./storage";
 import { timeframePresetValues } from "./timeframe";
+import { compareListeningPeriods, MAX_INSIGHT_RESULTS, rediscoverTracks } from "./history-insights";
 import type { ToolContext } from "./types";
 import { AppleMusicWriteUncertainError } from './apple-transport';
 
@@ -15,6 +16,13 @@ const TIMEFRAME_INPUT_SCHEMA = {
   end: z.string().optional().describe("Optional custom exclusive end as an ISO 8601 timestamp with Z or a UTC offset. Requires start and defaults to now."),
   timeZone: z.string().optional().describe("IANA time zone for calendar presets such as today, ytd, and last_year. Defaults to America/Denver.")
 };
+
+function insightDateRange() {
+  return z.object({
+    start: z.string().max(40).describe("Inclusive start as an ISO 8601 timestamp with Z or a UTC offset."),
+    end: z.string().max(40).describe("Exclusive end as an ISO 8601 timestamp with Z or a UTC offset.")
+  });
+}
 
 const READ_ONLY_APPLE = {
   readOnlyHint: true,
@@ -436,6 +444,40 @@ export function createAppleMusicMcp(ctx: ToolContext, onlyTool?: string): McpSer
       await audit(ctx.env, ctx.clientId, "apple_music_top_stats", "read", { ...timeframe, kind, limit, refreshFirst });
       return jsonText(result);
     }
+  );
+
+  if (!onlyTool || onlyTool === "apple_music_compare_periods") server.registerTool(
+    "apple_music_compare_periods",
+    toolConfig("apple_music_compare_periods", () => ({
+      title: "Compare Two Listening Periods",
+      description: "Use when the user asks how their listening changed between two date ranges. Compare artists or tracks in one read of the observed history. Returns counts and share of all observed events on each side, with the largest absolute share changes first. Check the returned coverage before interpreting missing or zero activity. Each period is limited to 366 days and 5,000 observations.",
+      annotations: READ_ONLY_BACKEND,
+      inputSchema: {
+        baseline: insightDateRange().describe("Reference date range to compare against."),
+        target: insightDateRange().describe("Date range to compare with the baseline."),
+        kind: z.enum(["artists", "tracks"]).default("artists"),
+        key: z.string().min(1).max(256).optional().describe("Return a specific item by exact artist name or recorded track ID. Totals and shares still use the full periods."),
+        limit: z.number().int().min(1).max(MAX_INSIGHT_RESULTS).default(10)
+      }
+    })),
+    async (options) => jsonText(await compareListeningPeriods(ctx.env.DB, options))
+  );
+
+  if (!onlyTool || onlyTool === "apple_music_rediscover_tracks") server.registerTool(
+    "apple_music_rediscover_tracks",
+    toolConfig("apple_music_rediscover_tracks", () => ({
+      title: "Rediscover Past Favorites",
+      description: "Use to find previously frequent tracks with no observations in a recent quiet period. Returns each track's source-period count, last estimated observation, and playlistTrack input when available. Treat absence as no recorded observations and check coverage. Present the list for review before any playlist changes. When the user wants to save it, use the existing playlist tools to preview the entire track batch with dryRun=true before adding. Scans at most 366 days from source start through asOf and accepts up to 10,000 observations.",
+      annotations: READ_ONLY_BACKEND,
+      inputSchema: {
+        source: insightDateRange().describe("Earlier range in which a track must meet the observation threshold."),
+        quietDays: z.number().int().min(1).max(365).default(60).describe("Exclude tracks observed in this many days immediately before asOf."),
+        minObservations: z.number().int().min(1).max(100).default(3).describe("Minimum observed events for a track during the source range."),
+        limit: z.number().int().min(1).max(MAX_INSIGHT_RESULTS).default(20),
+        asOf: z.string().max(40).optional().describe("End of the quiet period as an ISO 8601 timestamp with Z or a UTC offset. Defaults to now.")
+      }
+    })),
+    async (options) => jsonText(await rediscoverTracks(ctx.env.DB, options))
   );
 
   return server;

@@ -2,7 +2,7 @@
 
 A self-hosted [Model Context Protocol](https://modelcontextprotocol.io/) server that lets compatible AI assistants use your Apple Music account and query a listening-history database you control.
 
-Run it on **Cloudflare Workers with D1 and KV**. It does not need a computer left on, a Cloudflare Tunnel, or an AI provider API key. Each installation connects one Apple Music account; every authorized client gets the same 14 tools. You supply your own Apple credentials and music authorization.
+Run it on **Cloudflare Workers with D1 and KV**. It does not need a computer left on, a Cloudflare Tunnel, or an AI provider API key. Each installation connects one Apple Music account; every authorized client gets the same 16 tools. You supply your own Apple credentials and music authorization.
 
 ## Features
 
@@ -11,6 +11,7 @@ Run it on **Cloudflare Workers with D1 and KV**. It does not need a computer lef
 - **Playlist creation and appending:** resolve up to 100 catalog IDs or song name/artist pairs in one request, preview matches, reject ambiguity, and skip duplicates.
 - **Observed listening history:** collect Apple's current recently played window every two minutes, preserve events and distinct raw payload versions in D1, and query history with pagination.
 - **Timeframe analytics:** summaries and rankings for tracks, artists, albums, and genres; rolling, calendar, and exact custom ranges.
+- **Listening comparisons and rediscovery:** compare artists and tracks between two periods, and find past favorites to preview as a playlist.
 - **Remote client options:** Streamable HTTP with a bearer key, MCP OAuth, or a private capability URL that needs no extra password.
 - **Reliable collection:** shared leases, transactional snapshot updates, empty-window protection, overlap diagnostics, and persistent Apple rate-limit cooldowns.
 - **Efficient operation:** daily indexed maintenance, cached developer tokens and catalog searches, bounded private catalog RPC, and lazy MCP initialization.
@@ -138,7 +139,7 @@ The Music User Token may eventually expire. Apple supplies no refresh-token flow
 
 ### 6. Connect your AI client
 
-All three options grant the **same 14 tools** against the one connected account. There are no separate read-only roles.
+All three options grant the **same 16 tools** against the one connected account. There are no separate read-only roles.
 
 | Option | MCP URL | Authentication |
 | --- | --- | --- |
@@ -173,7 +174,7 @@ Examples for [Poke, custom connector clients, and Sites compatibility](docs/clie
 
 ### 7. Verify
 
-Discover tools and confirm that the client sees **14**. Call `apple_music_status`; it should report credentials configured and connected. Call `apple_music_analytics_status` and observe at least two actual scheduled successes about two minutes apart. Check the latest successful poll and any cooldown; a configured cron or manual refresh alone does not establish automatic collection.
+Discover tools and confirm that the client sees **16**. Call `apple_music_status`; it should report credentials configured and connected. Call `apple_music_analytics_status` and observe at least two actual scheduled successes about two minutes apart. Check the latest successful poll and any cooldown; a configured cron or manual refresh alone does not establish automatic collection.
 
 For playlist verification, start with `dryRun: true`. A real create or append changes the library, so only request one when you intend that change. Never automatically repeat an uncertain write.
 
@@ -195,6 +196,8 @@ For playlist verification, start with `dryRun: true`. A real create or append ch
 | `apple_music_analytics_status` | Ledger coverage, recent attempts, overlap/failure diagnostics, cooldown. |
 | `apple_music_listening_summary` | Observed totals and top categories for a timeframe. |
 | `apple_music_top_stats` | Rank tracks/artists/albums/genres: timeframe, `kind`, `limit`. |
+| `apple_music_compare_periods` | Compare observed counts and shares for artists or tracks: `baseline`, `target`, optional exact `key`. |
+| `apple_music_rediscover_tracks` | Find past favorites that went quiet: `source` date range, `quietDays`, `minObservations`, optional `asOf`. |
 
 ### Playlist example
 
@@ -234,6 +237,12 @@ Or provide an inclusive `start` and optional exclusive `end`, with explicit UTC/
 ```
 
 Calendar presets default to `America/Denver`; pass your own IANA `timeZone` as needed. Reuse a returned `timeframe.asOf` as the optional `asOf` input on other preset queries to keep their bounds aligned. Use exact start/end without `asOf` for custom ranges. The ledger remains live, so this does not freeze the database. For pagination, keep the same timeframe and use the returned `nextCursor` while `hasMore=true`. Custom ranges, SQL aggregation, and estimated timestamps all refer to the observed ledger, not complete Apple playback records.
+
+### Compare and rediscover
+
+Ask “Which artists gained the most share last month compared with the month before?” Comparison ranks changes in share of observed events and returns counts for both periods. Each date range uses an inclusive `start` and exclusive `end`, limited to 366 days and 5,000 events. Shares are unavailable for a period with zero observations.
+
+Ask “Find 20 tracks I played at least five times this summer that have gone quiet in the last 60 days.” Rediscovery reports the source count and last observation for each track. It examines the span from the source start through `asOf` (now by default), up to 366 days and 10,000 events. It uses recorded track IDs, so library and catalog versions can appear separately. Review the results before using the returned `playlistTrack` inputs in one playlist append preview with `dryRun: true`.
 
 ### Replay and ranking details
 
@@ -278,7 +287,7 @@ This repository contains reusable source, placeholder configuration, schema migr
 | Path | Contents |
 | --- | --- |
 | `src/index.ts` | Cloudflare authentication/routes, Cron, private `CatalogResolver` entrypoint. |
-| `src/mcp.ts`, `src/mcp-http.ts` | 14 tool schemas/handlers and bounded stateless HTTP transport. |
+| `src/mcp.ts`, `src/mcp-http.ts` | 16 tool schemas/handlers and bounded stateless HTTP transport. |
 | `src/apple.ts`, `src/apple-transport.ts` | Apple API, token/catalog caching, matching batches, retries/timeouts. |
 | `src/analytics.ts`, `src/recent-history.ts`, `src/timeframe.ts` | Ledger collection, snapshots, history pages, SQL analytics. |
 | `src/collector-control.ts` | Fenced leases, persisted cooldowns, daily maintenance gate. |
