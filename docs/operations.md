@@ -66,6 +66,12 @@ Standalone Cloudflare claims a durable maintenance lease once per day, then:
 
 Maintenance runs after collection returns and uses a separate daily lease. This avoids thousands of KV scans or repeated full diagnostic-table scans. If maintenance fails, it does not retry on every tick; inspect the logs and repair the cause. The durable maintenance gate remains held for its full day.
 
+### Preventing daily read spikes
+
+The collector looks up the prior attempt by seeking the current run ID and stepping back one row in insertion order. Keep failed and empty attempts in that sequence because they break timing continuity. Adding a secondary sort to a timestamp query can force SQLite to scan and sort the entire run history even with `LIMIT 1`.
+
+When changing the poll path, run the collector query-plan regression with populated fixtures and `ANALYZE`. Check the statement’s own D1 `meta.rows_read` on a local database with a large run history. A successful poll or a cheap status query alone cannot verify its cost. After a quota reset, confirm two new scheduled successes and inspect per-query read analytics before doing broader history checks.
+
 An unchanged poll skips the snapshot hash and saves diagnostics in the same fenced transaction as the snapshot. If D1 reports daily free-tier exhaustion, the affected Worker instance defers scheduled polls until midnight UTC. This in-memory delay resets on instance replacement and does not enforce an account-wide cap.
 
 Successful catalog searches are cached for 24 hours on Cloudflare when `CATALOG_RESOLVER` is bound. Developer JWTs are reused while unexpired, and storefront/user-token reads are memoized within a request. Catalog resolution splits large batches into private RPC calls of at most ten inputs, preserving each original input index. Keep the service binding in your configuration: an unbounded sequence of name lookups is not safe within a single free-tier invocation's request budget.

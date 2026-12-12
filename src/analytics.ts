@@ -69,13 +69,17 @@ async function collectRecentListening(
   // A client's display limit must not shrink the saved collector snapshot.
   const limit = RECENTLY_PLAYED_LIMIT;
   const resources = await api.recentlyPlayed(limit);
-  // One D1 read for both state keys and the preceding attempt. An intervening
-  // failed, empty or stale poll invalidates continuity even after a quick retry.
+  // The collection lease serializes attempts. Seek immediately before this run
+  // in insertion order. Sorting by started_at DESC, rowid DESC forced a full
+  // scan because the timestamp index breaks ties in ascending rowid order.
+  // A failed, empty or stale attempt breaks continuity even on a quick retry.
   const state = await env.DB.prepare(`SELECT
     (SELECT value FROM analytics_state WHERE key = ?) AS snapshot,
     (SELECT value FROM analytics_state WHERE key = 'recent_cursor_event_key') AS cursor,
     (SELECT CASE WHEN status = 'succeeded' AND fetched_count > 0 THEN started_at END
-     FROM collector_runs WHERE id <> ? ORDER BY started_at DESC, rowid DESC LIMIT 1) AS prior`)
+     FROM collector_runs
+     WHERE rowid < (SELECT rowid FROM collector_runs WHERE id = ?)
+     ORDER BY rowid DESC LIMIT 1) AS prior`)
     .bind(RECENT_SNAPSHOT_STATE_KEY, runId)
     .first<{snapshot: string | null; cursor: string | null; prior: string | null}>();
   const snapshotValue = state?.snapshot ?? undefined;

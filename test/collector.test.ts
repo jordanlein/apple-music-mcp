@@ -280,3 +280,30 @@ test('healthy polls bound batch skips while initial snapshots and outages stay u
   assert.equal(final.totals.plays,1);
   assert.equal(final.totals.skippedTracks,1);
 });
+
+test('previous poll lookup seeks by insertion order even with tied timestamps and a failed retry', async t => {
+  const {sqlite,env}=database();
+  t.after(()=>sqlite.close());
+  sqlite.exec(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<10000)
+    INSERT INTO collector_runs(id,trigger_source,status,started_at,fetched_count)
+    SELECT n,'scheduled','succeeded',datetime('2025-01-01','+'||n||' minutes'),30 FROM seq;
+    ANALYZE;`);
+  const prepare=env.DB.prepare;
+  let checked=false;
+  env.DB.prepare=(sql:string)=>{
+    if(sql.includes('AS prior') && sql.includes('FROM collector_runs')){
+      const plan=sqlite.prepare('EXPLAIN QUERY PLAN '+sql).all('snapshot','10000').map(r=>r.detail).join('\n');
+      assert.doesNotMatch(plan,/SCAN collector_runs|USE TEMP B-TREE/);
+      assert.match(plan,/SEARCH collector_runs USING INTEGER PRIMARY KEY/);
+      const query=sqlite.prepare(sql);
+      assert.equal(query.get('snapshot','10000')!.prior,sqlite.prepare("SELECT started_at FROM collector_runs WHERE id='9999'").get()!.started_at);
+      sqlite.exec("UPDATE collector_runs SET status='failed', started_at=(SELECT started_at FROM collector_runs WHERE id='9998') WHERE id='9999'");
+      assert.equal(query.get('snapshot','10000')!.prior,null);
+      checked=true;
+    }
+    return prepare(sql);
+  };
+  t.mock.method(AppleMusicApi.prototype,'recentlyPlayed',async()=>tracks('fixture',3));
+  await refreshRecentListeningAnalytics(env);
+  assert.equal(checked,true);
+});
