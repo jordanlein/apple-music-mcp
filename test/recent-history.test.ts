@@ -48,6 +48,19 @@ test("a completely replaced full Apple window reports a coverage gap", () => {
   assert.equal(diffRecentSnapshots(current, previous).gapDetected, true);
 });
 
+test("a stale upstream snapshot rolled back to an interior offset is ignored instead of treated as 30 new plays", () => {
+  const previous = Array.from({ length: 30 }, (_, index) => `track-${index}`);
+  const stale = [
+    ...previous.slice(11),
+    ...Array.from({ length: 11 }, (_, index) => `older-${index}`)
+  ];
+  const result = diffRecentSnapshots(stale, previous);
+  assert.equal(result.newCount, 0);
+  assert.equal(result.overlapCount, 19);
+  assert.equal(result.gapDetected, false);
+  assert.equal(result.staleSnapshotIgnored, true);
+});
+
 test("estimated timestamps remain newest-first within the polling interval", () => {
   const values = estimateObservedTimes(3, "2026-07-25T12:05:00.000Z", "2026-07-25T12:00:00.000Z");
   assert.equal(values.length, 3);

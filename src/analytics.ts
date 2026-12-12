@@ -142,14 +142,15 @@ async function collectRecentListening(
       );
   });
   const stateStatements: D1PreparedStatement[] = [];
-  // An unexpectedly empty response must not erase the preceding nonempty
-  // snapshot and turn its entire returning window into apparent new plays.
-  if (resources.length || !previousFingerprints.length) {
+  // An unexpectedly empty response or a stale upstream replica rollback must
+  // not erase the preceding snapshot and turn its returning window into new plays.
+  if (!diff.staleSnapshotIgnored && (resources.length || !previousFingerprints.length)) {
     stateStatements.push(env.DB.prepare(
       "INSERT INTO analytics_state (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP"
     ).bind(RECENT_SNAPSHOT_STATE_KEY, JSON.stringify({ capturedAt: startedAt, fingerprints })));
   }
-  if (latestKey) {
+  const updateCursor = Boolean(!diff.staleSnapshotIgnored && latestKey && latestKey !== previousCursor);
+  if (updateCursor) {
     stateStatements.push(
       env.DB.prepare(
         "INSERT INTO analytics_state (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP"
@@ -180,11 +181,12 @@ async function collectRecentListening(
     duplicateEvents: skipped,
     runId,
     startedAt,
-    latestCursorUpdated: Boolean(latestKey),
+    latestCursorUpdated: updateCursor,
     inferredNewItems: diff.newCount,
     overlapItems: diff.overlapCount,
     initialSnapshot: diff.initialSnapshot,
-    gapDetected: diff.gapDetected
+    gapDetected: diff.gapDetected,
+    ...(diff.staleSnapshotIgnored ? { staleSnapshotIgnored: true } : {})
   };
 }
 
@@ -487,6 +489,7 @@ interface AnalyticsRefreshResult {
   overlapItems: number;
   initialSnapshot: boolean;
   gapDetected: boolean;
+  staleSnapshotIgnored?: boolean;
 }
 
 interface RecentListeningHistory {

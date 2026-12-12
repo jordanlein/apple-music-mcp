@@ -46,5 +46,10 @@ export async function recordRateLimitCooldown(db: D1Database, delayMs: number, n
 export async function claimScheduledMaintenance(db: D1Database, now = Date.now()) {
   // Retain this lease for the full day, including when cleanup fails, so a
   // repeated failure cannot turn every collection tick into another KV scan.
-  return (await acquireLease(db, 'scheduled_maintenance', crypto.randomUUID(), now, 86_400_000)).acquired;
+  const claimed = await db.prepare(
+    `INSERT INTO collector_control (name, owner, lease_until_ms, cooldown_until_ms) VALUES (?, ?, ?, 0)
+     ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, lease_until_ms = excluded.lease_until_ms
+     WHERE collector_control.lease_until_ms <= ? AND collector_control.cooldown_until_ms <= ?`
+  ).bind('scheduled_maintenance', crypto.randomUUID(), now + 86_400_000, now, now).run();
+  return claimed.meta.changes > 0;
 }

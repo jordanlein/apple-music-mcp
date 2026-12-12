@@ -21,7 +21,7 @@ const { AppleMusicApi } = await import("../src/apple.ts");
 
 function database() {
   const sqlite = new DatabaseSync(":memory:");
-  for (const migration of ["0001_init", "0002_listening_analytics", "0003_indefinite_history", "0004_resource_versions", "0005_generic_audit_log", "0006_collector_diagnostics", "0007_collector_control"]) {
+  for (const migration of ["0001_init", "0002_listening_analytics", "0003_indefinite_history", "0004_resource_versions", "0005_generic_audit_log", "0006_collector_diagnostics", "0007_collector_control", "0008_efficient_maintenance", "0009_migration_archive", "0010_catalog_cache", "0011_skip_and_rollback_detection"]) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), "utf8"));
   }
   let failEventInsert = false;
@@ -72,9 +72,11 @@ test("collector records empty and successful scheduled polls with a complete sna
   const initial = await refreshRecentListeningAnalytics(env, { limit: 1, trigger: "scheduled" });
   assert.equal(initial.inserted, 30);
   assert.equal(initial.initialSnapshot, true);
+  assert.equal(initial.latestCursorUpdated, true);
   const unchanged = await refreshRecentListeningAnalytics(env);
   assert.equal(unchanged.inserted, 0);
   assert.equal(unchanged.overlapItems, 30);
+  assert.equal(unchanged.latestCursorUpdated, false);
   response = tracks("new", 30);
   const replaced = await refreshRecentListeningAnalytics(env);
   assert.equal(replaced.gapDetected, true);
@@ -102,6 +104,30 @@ test("an empty response does not erase a snapshot or duplicate its returning tra
   const result = await refreshRecentListeningAnalytics(env);
   assert.equal(result.inserted, 0);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM listen_events").get()!.n, 3);
+});
+
+test("a stale upstream rollback snapshot neither inserts fake plays nor overwrites the newer snapshot", async (t) => {
+  const { sqlite, env } = database();
+  t.after(() => sqlite.close());
+  const latestWindow = tracks("t", 30);
+  const staleWindow = [...latestWindow.slice(12), ...tracks("older", 12)];
+  let response = latestWindow;
+  t.mock.method(AppleMusicApi.prototype, "recentlyPlayed", async () => response);
+  const initial = await refreshRecentListeningAnalytics(env);
+  assert.equal(initial.inserted, 30);
+  const savedSnapshot = sqlite.prepare("SELECT value FROM analytics_state WHERE key = 'recent_snapshot_v2'").get()!.value;
+
+  response = staleWindow;
+  const stalePoll = await refreshRecentListeningAnalytics(env);
+  assert.equal(stalePoll.inserted, 0);
+  assert.equal(stalePoll.staleSnapshotIgnored, true);
+  assert.equal(stalePoll.gapDetected, false);
+  assert.equal(sqlite.prepare("SELECT value FROM analytics_state WHERE key = 'recent_snapshot_v2'").get()!.value, savedSnapshot);
+
+  response = latestWindow;
+  const catchupPoll = await refreshRecentListeningAnalytics(env);
+  assert.equal(catchupPoll.inserted, 0);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM listen_events").get()!.n, 30);
 });
 
 test("Apple failures persist safe diagnostics and leave the snapshot intact", async (t) => {

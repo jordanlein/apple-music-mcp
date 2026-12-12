@@ -19,6 +19,7 @@ export interface SnapshotDiff {
   overlapCount: number;
   gapDetected: boolean;
   initialSnapshot: boolean;
+  staleSnapshotIgnored?: boolean;
 }
 
 export function resourceFingerprint(resource: AppleResource): string {
@@ -59,6 +60,33 @@ export function diffRecentSnapshots(current: string[], previous: string[]): Snap
     if (overlap > bestOverlap || (overlap === bestOverlap && overlap > 0 && (bestStart < 0 || start < bestStart))) {
       bestStart = start;
       bestOverlap = overlap;
+    }
+  }
+
+  if (bestStart < 0 || bestOverlap <= 1) {
+    let bestRollbackOverlap = 0;
+    for (let prevStart = 1; prevStart < previous.length; prevStart += 1) {
+      let overlap = 0;
+      while (
+        overlap < current.length
+        && prevStart + overlap < previous.length
+        && current[overlap] === previous[prevStart + overlap]
+      ) {
+        overlap += 1;
+      }
+      const expectedSuffixOverlap = Math.min(current.length, previous.length - prevStart);
+      if (overlap >= 2 && overlap === expectedSuffixOverlap && overlap > bestRollbackOverlap) {
+        bestRollbackOverlap = overlap;
+      }
+    }
+    if (bestRollbackOverlap >= 2 && bestRollbackOverlap > bestOverlap) {
+      return {
+        newCount: 0,
+        overlapCount: bestRollbackOverlap,
+        gapDetected: false,
+        initialSnapshot: false,
+        staleSnapshotIgnored: true
+      };
     }
   }
 
