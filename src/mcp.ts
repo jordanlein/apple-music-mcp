@@ -116,12 +116,14 @@ export function createAppleMusicMcp(ctx: ToolContext, onlyTool?: string): McpSer
         ...TIMEFRAME_INPUT_SCHEMA,
         limit: z.number().int().min(1).max(200).default(50).describe("Maximum songs in this page, from 1 to 200. Keep this small for client efficiency."),
         cursor: z.string().max(1024).optional().describe("Opaque nextCursor from the previous page. It preserves the original range, so other timeframe fields may be omitted while paging."),
+        includePredictions: z.boolean().default(false).describe("For unscored tracks, optionally estimate play probability from at least five earlier high-confidence examples in this timeframe. Predictions never affect totals."),
+        highConfidenceOnly: z.boolean().default(false).describe("Exclude probable midpoint estimates. Only count classifications supported by the full polling range."),
         refreshFirst: z.boolean().default(true).describe("Refresh the 30-track Apple window before querying Cloudflare history.")
       }
     })),
-    async ({ preset, start, end, timeZone, asOf, limit, cursor, refreshFirst }) => {
+    async ({ preset, start, end, timeZone, asOf, highConfidenceOnly, includePredictions, limit, cursor, refreshFirst }) => {
       if (refreshFirst) await refreshRecentListeningAnalytics(ctx.env);
-      const result = await recentListeningHistory(ctx.env, { preset, start, end, timeZone, asOf, limit, cursor });
+      const result = await recentListeningHistory(ctx.env, { preset, start, end, timeZone, asOf, highConfidenceOnly, includePredictions, limit, cursor });
       await audit(ctx.env, ctx.clientId, "apple_music_recently_played", "read", {
         preset,
         start,
@@ -408,16 +410,17 @@ export function createAppleMusicMcp(ctx: ToolContext, onlyTool?: string): McpSer
     "apple_music_listening_summary",
     toolConfig("apple_music_listening_summary", () => ({
       title: "Summarize Observed Listening",
-      description: "Use for a Stats.fm/Airbuds-style overview of observed listening during any preset or exact custom timeframe. Returns SQL-computed estimated plays and listening minutes, unique counts, top tracks/artists/albums/genres, recent tracks, and explicit coverage metadata without loading the full history into the client or Worker. The ledger is retained indefinitely but begins when the collector first observed plays; use apple_music_replay_summary for official year-level rankings and any totals Apple actually supplies, apple_music_recently_played for a paged track sequence, or apple_music_top_stats for one ranked category.",
+      description: "Use for a Stats.fm/Airbuds-style overview of observed listening during any preset or exact custom timeframe. Unknown and pending events are excluded from plays, skips and minutes. Returns SQL-computed estimated plays and listening minutes, unique counts, top tracks/artists/albums/genres, recent tracks, and explicit coverage metadata without loading the full history into the client or Worker. The ledger is retained indefinitely but begins when the collector first observed plays; use apple_music_replay_summary for official year-level rankings and any totals Apple actually supplies, apple_music_recently_played for a paged track sequence, or apple_music_top_stats for one ranked category.",
       annotations: REFRESHING_READ,
       inputSchema: {
         ...TIMEFRAME_INPUT_SCHEMA,
+        highConfidenceOnly: z.boolean().default(false).describe("Exclude probable midpoint estimates. Only count classifications supported by the full polling range."),
         refreshFirst: z.boolean().default(true).describe("Refresh Apple's current 30-track window into the backend ledger before summarizing; defaults to true and does not modify the Apple Music library.")
       }
     })),
-    async ({ preset, start, end, timeZone, asOf, refreshFirst }) => {
+    async ({ preset, start, end, timeZone, asOf, highConfidenceOnly, refreshFirst }) => {
       if (refreshFirst) await refreshRecentListeningAnalytics(ctx.env);
-      const timeframe = { preset, start, end, timeZone, asOf };
+      const timeframe = { preset, start, end, timeZone, asOf, highConfidenceOnly };
       const result = await listeningSummary(ctx.env, timeframe);
       await audit(ctx.env, ctx.clientId, "apple_music_listening_summary", "read", { ...timeframe, refreshFirst });
       return jsonText(result);
@@ -428,19 +431,21 @@ export function createAppleMusicMcp(ctx: ToolContext, onlyTool?: string): McpSer
     "apple_music_top_stats",
     toolConfig("apple_music_top_stats", () => ({
       title: "Rank Observed Listening Stats",
-      description: "Use when the user asks for one ranked observed category—top tracks, artists, albums, or genres—during any preset or exact custom timeframe. D1 performs the aggregation and returns only the requested ranking plus coverage metadata, making even all-time questions efficient for the client. These are collector observations, not authoritative year-level totals; use apple_music_replay_summary for official Replay or apple_music_listening_summary for a multi-category overview.",
+      description: "Use when the user asks for one ranked observed category—top tracks, artists, albums, or genres—during any preset or exact custom timeframe. By default only estimated plays at or above 50% completion qualify. Use metric observations for older history without timing evidence. D1 performs the aggregation and returns only the requested ranking plus coverage metadata, making even all-time questions efficient for the client. These are collector observations, not authoritative year-level totals; use apple_music_replay_summary for official Replay or apple_music_listening_summary for a multi-category overview.",
       annotations: REFRESHING_READ,
       inputSchema: {
         ...TIMEFRAME_INPUT_SCHEMA,
+        metric: z.enum(["estimated_plays", "observations"]).default("estimated_plays"),
         kind: z.enum(["tracks", "artists", "albums", "genres"]).default("tracks").describe("Single category to rank: tracks, artists, albums, or genres. Defaults to tracks."),
         limit: z.number().int().min(1).max(50).default(10).describe("Maximum ranked items to return, from 1 to 50."),
+        highConfidenceOnly: z.boolean().default(false).describe("Exclude probable midpoint estimates. Only count classifications supported by the full polling range."),
         refreshFirst: z.boolean().default(true).describe("Refresh Apple's current 30-track window into the backend ledger before ranking; defaults to true and does not modify the Apple Music library.")
       }
     })),
-    async ({ preset, start, end, timeZone, asOf, kind, limit, refreshFirst }) => {
+    async ({ preset, start, end, timeZone, asOf, highConfidenceOnly, metric, kind, limit, refreshFirst }) => {
       if (refreshFirst) await refreshRecentListeningAnalytics(ctx.env);
-      const timeframe = { preset, start, end, timeZone, asOf };
-      const result = await topListeningStats(ctx.env, timeframe, kind, limit);
+      const timeframe = { preset, start, end, timeZone, asOf, highConfidenceOnly };
+      const result = await topListeningStats(ctx.env, timeframe, kind, limit, metric);
       await audit(ctx.env, ctx.clientId, "apple_music_top_stats", "read", { ...timeframe, kind, limit, refreshFirst });
       return jsonText(result);
     }

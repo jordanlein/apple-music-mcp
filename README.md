@@ -9,7 +9,7 @@ Run it on **Cloudflare Workers with D1 and KV**. It does not need a computer lef
 - **Library and discovery:** search the catalog, browse playlists and their tracks, and get personalized recommendations and heavy rotation.
 - **Official Apple Music Replay:** request the latest eligible year's summary and top content directly from Apple.
 - **Playlist creation and appending:** resolve up to 100 catalog IDs or song name/artist pairs in one request, preview matches, reject ambiguity, and skip duplicates.
-- **Observed listening history:** collect Apple's current recently played window every two minutes, preserve events and distinct raw payload versions in D1, and query history with pagination.
+- **Observed listening history:** collect Apple's current recently played window every minute with the standalone example configuration, preserve events and distinct raw payload versions in D1, and query history with pagination.
 - **Timeframe analytics:** summaries and rankings for tracks, artists, albums, and genres; rolling, calendar, and exact custom ranges.
 - **Listening comparisons and rediscovery:** compare artists and tracks between two periods, and find past favorites to preview as a playlist.
 - **Remote client options:** Streamable HTTP with a bearer key, MCP OAuth, or a private capability URL that needs no extra password.
@@ -34,6 +34,18 @@ flowchart LR
 ```
 
 The browser setup flow obtains a Music User Token. The server encrypts it with AES-GCM before storing it in D1, and signs short-lived ES256 developer tokens with your Apple private key. The collector compares successive recently played windows and commits new events and the new snapshot together.
+
+### Choose a listening metric
+
+| Question | Tool and settings | What the result means |
+| --- | --- | --- |
+| What did Apple report for my year? | `apple_music_replay_summary` | Official Replay rankings and any totals Apple supplies |
+| Which tracks appeared most often, including older history? | `apple_music_top_stats` with `metric: "observations"` | All unsuppressed observations, including skips and unscored events |
+| What did I likely play? | `apple_music_listening_summary` or default `apple_music_top_stats` | At least 50% estimated completion, including probable plays |
+| Which classifications hold across the full timing range? | Add `highConfidenceOnly: true` to estimated stats, summary or history | Excludes ambiguous midpoint estimates |
+| What evidence is available for a particular track? | `apple_music_recently_played` | Timing range, status, confidence and optional prediction |
+
+**Upgrading an existing installation?** Migration `0012_timing_evidence.sql` preserves older observations. Estimated rankings can start empty because the new timing fields only populate on future polls. Choose observation rankings for older periods. See [historical review](docs/operations.md#offline-historical-review) for a local, read-only analysis.
 
 **Observed history is approximate.** Apple returns at most 30 recent tracks and no exact play timestamps. Collection cannot backfill old activity or guarantee complete coverage. Use Replay for Apple's official rankings; account-wide plays/minutes are available only when Apple explicitly supplies them. See [history and operations](docs/operations.md).
 
@@ -114,16 +126,16 @@ npx wrangler secret put APPLE_PRIVATE_KEY
 
 ```sh
 npx wrangler d1 migrations list apple-music-mcp --remote
-npx wrangler d1 migrations apply apple-music-mcp --remote
 npm test
 npm run typecheck
-npx wrangler deploy --dry-run
-npm run deploy
+npx wrangler deploy --dry-run --keep-vars
+npx wrangler d1 migrations apply apple-music-mcp --remote
+npm run deploy -- --keep-vars
 ```
 
 Apply **all** migrations before running the new code. They create the encrypted-token/configuration tables, listening ledger and payload versions, diagnostic/audit tables, fenced collector controls, maintenance indexes, migration archives, and catalog cache.
 
-The example config enables one `*/2 * * * *` Cron Trigger and a private catalog resolver binding. No separate helper Worker or Tunnel is needed. Keep `SITE_COLLECTOR_URL` unset for standalone Cloudflare operation.
+The example config enables one `* * * * *` Cron Trigger (every minute) and a private catalog resolver binding. No separate helper Worker or Tunnel is needed. Keep `SITE_COLLECTOR_URL` unset for standalone Cloudflare operation.
 
 ### 5. Authorize Apple Music
 
@@ -174,7 +186,7 @@ Examples for [Poke, custom connector clients, and Sites compatibility](docs/clie
 
 ### 7. Verify
 
-Discover tools and confirm that the client sees **16**. Call `apple_music_status`; it should report credentials configured and connected. Call `apple_music_analytics_status` and observe at least two actual scheduled successes about two minutes apart. Check the latest successful poll and any cooldown; a configured cron or manual refresh alone does not establish automatic collection.
+Discover tools and confirm that the client sees **16**. Call `apple_music_status`; it should report credentials configured and connected. Call `apple_music_analytics_status` and observe at least two actual scheduled successes about one minute apart with the example configuration. Check the latest successful poll and any cooldown; a configured cron or manual refresh alone does not establish automatic collection.
 
 For playlist verification, start with `dryRun: true`. A real create or append changes the library, so only request one when you intend that change. Never automatically repeat an uncertain write.
 
@@ -183,7 +195,7 @@ For playlist verification, start with `dryRun: true`. A real create or append ch
 | Tool | Purpose / main inputs |
 | --- | --- |
 | `apple_music_status` | Connection, credentials, token update time, storefront. |
-| `apple_music_recently_played` | Bounded observed history: timeframe, `limit`, `cursor`, `refreshFirst`. |
+| `apple_music_recently_played` | Paged observations with optional `includePredictions` and `highConfidenceOnly`. |
 | `apple_music_heavy_rotation` | Apple's heavy rotation; `limit` up to 10. |
 | `apple_music_recommendations` | Personalized recommendation groups; `limit` up to 10. |
 | `apple_music_replay_summary` | Official latest eligible year rankings, catalog-enriched songs, and explicit totals availability. |
@@ -194,8 +206,8 @@ For playlist verification, start with `dryRun: true`. A real create or append ch
 | `apple_music_add_tracks_to_playlist` | Resolve/preview/deduplicate/append: `playlistId`, up to 100 `tracks`, `dryRun`, `allowPartial`. |
 | `apple_music_analytics_refresh` | Refresh the complete available recent window, up to 30 tracks. |
 | `apple_music_analytics_status` | Ledger coverage, recent attempts, overlap/failure diagnostics, cooldown. |
-| `apple_music_listening_summary` | Observed totals and top categories for a timeframe. |
-| `apple_music_top_stats` | Rank tracks/artists/albums/genres: timeframe, `kind`, `limit`. |
+| `apple_music_listening_summary` | Estimated plays, minutes, skips, unscored events and top categories. |
+| `apple_music_top_stats` | Rank tracks, artists, albums or genres by `estimated_plays` or `observations`. |
 | `apple_music_compare_periods` | Compare observed counts and shares for artists or tracks: `baseline`, `target`, optional exact `key`. |
 | `apple_music_rediscover_tracks` | Find past favorites that went quiet: `source` date range, `quietDays`, `minObservations`, optional `asOf`. |
 

@@ -2,7 +2,7 @@
 
 ## What history means
 
-The collector observes Apple's recently played window, up to 30 tracks, every two minutes. Apple does not supply exact play timestamps here. `observedAt` values are estimates, and repeated plays, late upstream updates, downtime, or more than 30 changes between polls can make coverage incomplete. It cannot reconstruct unobserved activity or infer exactly which songs were skipped.
+The standalone Cloudflare example polls Apple's recently played window (up to 30 tracks) every minute. Apple does not supply exact play timestamps here. `observedAt` values are estimates, and repeated plays, late upstream updates, downtime, or more than 30 changes between polls can make coverage incomplete. It cannot reconstruct unobserved activity or infer exactly which songs were skipped.
 
 Use `apple_music_replay_summary` for Apple's official latest eligible year Replay rankings. Check `totalsAvailable`: Apple may omit account-wide plays/minutes, and catalog album track counts must never be treated as listening totals. Use the D1 history tools for the ledger observed since collection began. A gap between song timestamps does not establish collector downtime. A full new window without overlap flags possible coverage loss, not a known number of missing plays. `skipped_count` refers to duplicate event inserts, not skipped songs.
 
@@ -16,9 +16,46 @@ The 180-second fenced lease prevents two writers from advancing history simultan
 
 Manual refresh and Cron share the same lease. `busy` and `cooldown` are intentional deferrals that do not contact Apple or advance history. Their temporary run IDs are not persisted collector rows. Apple 429 responses persist a shared cooldown based on `Retry-After`, with a minimum minute and a default five minutes. Respect that retry time rather than repeatedly forcing refreshes.
 
+## Upgrade and verify
+
+1. Confirm the Worker name, D1 binding, service binding and cron in the private configuration. Record the active Worker version and review pending migrations.
+2. Run the [deployment checks](../README.md#4-apply-migrations-validate-deploy). Apply the additive schema change before serving code that writes timing fields. Keep existing dashboard variables when deploying.
+3. Confirm the intended version serves all traffic. Check two successive scheduled successes in `apple_music_analytics_status` and compare their timestamps to the configured interval. A manual refresh cannot verify cron delivery.
+4. Test [observation rankings and estimated results](clients.md#query-history-without-starting-another-poll) over a short known period. An older period can legitimately return observations and zero estimated plays.
+
+If the new Worker fails, restore the previous Worker version while retaining the nullable columns. Do not restore an old database over newly collected events. Check cron delivery again after rollback.
+
+## Estimated playback
+
+Apply migration `0012_timing_evidence.sql` before upgrading the collector or analytics queries. It adds nullable poll bounds, batch size and a continuity identifier. Existing rows stay unchanged. The first snapshot, a missing duration or a transition without overlap cannot establish playback duration. Empty, stale and failed responses or delays above 1.5 times the configured interval break continuity. At one-minute cadence the cutoff is 90 seconds.
+
+### Reading the estimates
+
+If successive track starts fall in intervals [a,b] and [c,d], their separation ranges from max(0,c−b) to d−a. The upper bound is capped at track duration. Tracks from a shared batch have the same start interval. Their interpolated timestamps establish order only. A lower bound beyond the track duration or an observation gap longer than the duration plus five minutes flags a likely session end and prevents a full-play assumption.
+
+- `high_confidence` means the whole range supports a play (at least 50%) or a skip. Under 25% is an early skip. From 25% to below 50% is a partial skip. If the range spans 25% but stays below 50%, `skipped_unspecified` counts as a skip with unknown listening time.
+- `probable` uses the midpoint estimate for ambiguous single additions. Set `highConfidenceOnly: true` to exclude these from minutes, counts and rankings. History cursors retain the chosen mode.
+- `unknown` covers unsupported transitions, ambiguous batches and suspected session ends. The latest eligible track remains pending. Neither contributes to plays, skips or minutes.
+
+Listening time starts at 25%. These ranges assume continuous playback and timely Apple updates. Pauses, delayed updates and repeats can invalidate the assumptions. No Apple feed observation is labeled measured.
+
+On `apple_music_recently_played`, `includePredictions: true` adds an optional probability for unknown classifications. Only earlier high-confidence examples with the same resource type and track ID in the selected range qualify. At least five examples are required. The estimate is (plays + 1) / (examples + 2), a smoothed historical rate that can be biased toward easily classified tracks. Predictions never train future predictions or affect totals. Use a bounded timeframe to limit sorting work and `refreshFirst: false` to avoid initiating a poll.
+
+### Offline historical review
+
+Run against a local SQLite copy with migration 0011 or later and retained collector diagnostics. Use explicit UTC bounds of at most 31 days. The report contains private event IDs.
+
+```sh
+node --experimental-strip-types scripts/reconstruct-history.mjs /path/to/copy.sqlite 2026-12-01T00:00:00Z 2026-12-08T00:00:00Z
+```
+
+The script opens the source read-only. It matches complete single and multi-track batches using exact v2 timestamps, positions and transition IDs, then runs the same scoring rules in memory. It assumes a one-minute schedule, starts fresh at the range boundary and leaves incomplete matches unscored. It makes no network requests or historical writes. Results do not automatically populate live rankings.
+
 ## Cost and maintenance
 
-One two-minute cron produces up to **720 ticks/day**. Collection uses D1 and Apple, not KV. OAuth client registration, grants, token handling, revocation, and garbage collection use KV.
+A one-minute cron schedules **1,440 ticks/day**. Keep `COLLECTOR_POLL_INTERVAL_SECONDS` aligned with the cron expression (60 for `* * * * *`). The variable sets the expected interval for diagnostics and timing checks. It does not schedule polls. Collection uses D1 and Apple, not KV. OAuth client registration, grants, token handling, revocation, and garbage collection use KV.
+
+Check per-invocation CPU time and CPU limit errors separately from daily request and D1 usage. The [Workers Free CPU limit](https://developers.cloudflare.com/workers/platform/limits/) is 10 ms per cron invocation. Polling less often reduces daily volume but does not increase that allowance.
 
 Standalone Cloudflare claims a durable maintenance lease once per day, then:
 
@@ -27,7 +64,9 @@ Standalone Cloudflare claims a durable maintenance lease once per day, then:
 - Prunes operational ingestion diagnostics older than 30 days through an indexed predicate.
 - Deletes expired catalog-cache rows using an expiry index.
 
-Maintenance is outside each collection pass. This avoids thousands of KV scans or repeated full diagnostic-table scans. If maintenance fails, it does not retry on every tick; inspect the logs and repair the cause. The durable maintenance gate remains held for its full day.
+Maintenance runs after collection returns and uses a separate daily lease. This avoids thousands of KV scans or repeated full diagnostic-table scans. If maintenance fails, it does not retry on every tick; inspect the logs and repair the cause. The durable maintenance gate remains held for its full day.
+
+An unchanged poll skips the snapshot hash and saves diagnostics in the same fenced transaction as the snapshot. If D1 reports daily free-tier exhaustion, the affected Worker instance defers scheduled polls until midnight UTC. This in-memory delay resets on instance replacement and does not enforce an account-wide cap.
 
 Successful catalog searches are cached for 24 hours on Cloudflare when `CATALOG_RESOLVER` is bound. Developer JWTs are reused while unexpired, and storefront/user-token reads are memoized within a request. Catalog resolution splits large batches into private RPC calls of at most ten inputs, preserving each original input index. Keep the service binding in your configuration: an unbounded sequence of name lookups is not safe within a single free-tier invocation's request budget.
 

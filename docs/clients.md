@@ -52,11 +52,37 @@ A vault placeholder appearing in a path is not necessarily substituted with the 
 
 A successful status test verifies the connection; it does not mean every possible future playlist write is guaranteed. Do not test writes against someone's library without their authorization.
 
+## Query history without starting another poll
+
+Refresh the client’s tool list after upgrading. The same 16 tools now accept additional history options. Use `refreshFirst: false` for repeat queries when the scheduled collector is current. The query still reads D1 and may write an audit entry.
+
+For older history, call `apple_music_top_stats` with these arguments.
+
+```json
+{ "preset": "30d", "kind": "artists", "metric": "observations", "limit": 10, "refreshFirst": false }
+```
+
+Read `items[].observations`. This mode omits play counts and minutes. It cannot be combined with `highConfidenceOnly: true`. Comparison and rediscovery also count observations.
+
+For estimates based only on classifications supported across the full range, call `apple_music_listening_summary`.
+
+```json
+{ "preset": "7d", "highConfidenceOnly": true, "refreshFirst": false }
+```
+
+Check `totals.observedEvents` and `totals.unscoredEvents` alongside `totals.plays`. An empty ranking can mean that the period lacks timing evidence. To inspect individual observations, call `apple_music_recently_played`.
+
+```json
+{ "preset": "7d", "includePredictions": true, "limit": 20, "refreshFirst": false }
+```
+
+Use `playStatus` for classification and `evidence` for confidence. A missing prediction is normal when the track has fewer than five qualifying prior examples. Predictions do not change the totals. Keep the cursor when paging so that the range and evidence settings stay fixed.
+
 ## Optional owner-private Sites proxy
 
 A thin private Site can retain an existing Sites-created ChatGPT/Codex plugin while Cloudflare owns the database and collector. External clients then connect directly to Cloudflare.
 
-1. Complete the Cloudflare migration and verify its data, Apple authorization, tools, and two-minute collector first.
+1. Complete the Cloudflare migration and verify its data, Apple authorization, tools, and scheduled collector at its configured interval first.
 2. In the existing private Site's production environment, set `CLOUDFLARE_MCP_URL` as a **secret** containing your complete Cloudflare capability URL. This implementation accepts HTTPS `workers.dev` targets.
 3. Keep the Site owner identity and private access controls in place. Set `SITE_COLLECTOR_ACTIVE=false` and `SITE_MIGRATION_ENABLED=false`; remove the old Cloudflare-to-Sites forwarding mode from the canonical Worker's configuration.
 4. Build/publish the tested `src/sites.ts` entrypoint through the Sites plugin's supported workflow. Apply the new environment revision by deploying a saved version. `npm run deploy` is only for the Cloudflare Worker.

@@ -13,7 +13,7 @@ binding = "OAUTH_KV"
 id = "<YOUR_KV_NAMESPACE_ID>"
 
 [triggers]
-crons = ["*/2 * * * *"]
+crons = ["* * * * *"]
 
 [[d1_databases]]
 binding = "DB"
@@ -25,7 +25,7 @@ migrations_dir = "migrations"
 APPLE_STOREFRONT = "us"
 APPLE_DEVELOPER_TOKEN_TTL_SECONDS = "3600"
 AUDIT_RETENTION_DAYS = "90"
-COLLECTOR_POLL_INTERVAL_SECONDS = "120"
+COLLECTOR_POLL_INTERVAL_SECONDS = "60"
 COLLECTOR_ACTIVE = "true"
 
 # Keep service equal to this file's top-level name if you rename the Worker.

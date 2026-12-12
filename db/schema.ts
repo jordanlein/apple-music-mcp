@@ -35,6 +35,10 @@ export const listen_events = sqliteTable("listen_events", {
   observed_at: text("observed_at").notNull().default(sql`CURRENT_TIMESTAMP`),
   raw_json: text("raw_json"),
   resource_hash: text("resource_hash"),
+  poll_start_ms: integer("poll_start_ms"),
+  poll_end_ms: integer("poll_end_ms"),
+  batch_size: integer("batch_size"),
+  timing_segment: text("timing_segment"),
   suppressed_reason: text("suppressed_reason"),
 }, (t) => [index("idx_listen_events_observed_at_id").on(sql`${t.observed_at} DESC`, sql`${t.id} DESC`), index("idx_listen_events_artist").on(t.artist_name, t.observed_at), uniqueIndex("listen_events_event_key_unique").on(t.event_key)]);
 

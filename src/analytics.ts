@@ -1,3 +1,4 @@
+import { scoredEventsCte, priorTrackEvidence, predictPlay } from "./playback-evidence";
 import { AppleMusicApi } from "./apple";
 import { compactResource } from "./format";
 import { classifyCollectorError } from "./collector-diagnostics";
@@ -68,27 +69,37 @@ async function collectRecentListening(
   // A client's display limit must not shrink the saved collector snapshot.
   const limit = RECENTLY_PLAYED_LIMIT;
   const resources = await api.recentlyPlayed(limit);
-  const [snapshotValue, previousCursor] = await Promise.all([
-    getAnalyticsState(env, RECENT_SNAPSHOT_STATE_KEY),
-    getAnalyticsState(env, "recent_cursor_event_key")
-  ]);
+  // One D1 read for both state keys and the preceding attempt. An intervening
+  // failed, empty or stale poll invalidates continuity even after a quick retry.
+  const state = await env.DB.prepare(`SELECT
+    (SELECT value FROM analytics_state WHERE key = ?) AS snapshot,
+    (SELECT value FROM analytics_state WHERE key = 'recent_cursor_event_key') AS cursor,
+    (SELECT CASE WHEN status = 'succeeded' AND fetched_count > 0 THEN started_at END
+     FROM collector_runs WHERE id <> ? ORDER BY started_at DESC, rowid DESC LIMIT 1) AS prior`)
+    .bind(RECENT_SNAPSHOT_STATE_KEY, runId)
+    .first<{snapshot: string | null; cursor: string | null; prior: string | null}>();
+  const snapshotValue = state?.snapshot ?? undefined;
+  const previousCursor = state?.cursor;
   const storedSnapshot = parseRecentSnapshot(snapshotValue);
   const previousFingerprints = storedSnapshot?.fingerprints ?? (previousCursor ? [previousCursor] : []);
   const fingerprints = resources.map(resourceFingerprint);
   const diff = diffRecentSnapshots(fingerprints, previousFingerprints);
   const newlyObserved = resources.slice(0, diff.newCount);
   const observedTimes = estimateObservedTimes(newlyObserved.length, startedAt, storedSnapshot?.capturedAt);
-  const transitionId = await snapshotTransitionId(storedSnapshot?.capturedAt, previousFingerprints, fingerprints);
+  const transitionId = newlyObserved.length
+    ? await snapshotTransitionId(storedSnapshot?.capturedAt, previousFingerprints, fingerprints)
+    : undefined;
   const latestKey = fingerprints[0];
   const previousPollAt = storedSnapshot?.capturedAt ?? null;
   const pollIntervalMs = previousPollAt && Number.isFinite(Date.parse(previousPollAt))
     ? Math.max(0, Date.parse(startedAt) - Date.parse(previousPollAt))
     : null;
-  await env.DB.prepare(
-    `UPDATE collector_runs SET previous_poll_at = ?, poll_interval_ms = ?, fetched_count = ?,
-     inferred_new_count = ?, overlap_count = ?, initial_snapshot = ?, gap_detected = ? WHERE id = ?`
-  ).bind(previousPollAt, pollIntervalMs, resources.length, diff.newCount, diff.overlapCount,
-    Number(diff.initialSnapshot), Number(diff.gapDetected), runId).run();
+  // Allow scheduling jitter but break the chain after a missed tick.
+  const continuous = previousPollAt !== null && state?.prior === previousPollAt
+    && pollIntervalMs !== null && pollIntervalMs > 0 && pollIntervalMs <= 1.5 * expectedPollIntervalMs(env)
+    && !diff.initialSnapshot && !diff.gapDetected && diff.overlapCount > 0;
+  const timingSegment = continuous && storedSnapshot?.timingSegment ? storedSnapshot.timingSegment : runId;
+
   let inserted = 0;
   let skipped = 0;
 
@@ -123,8 +134,8 @@ async function collectRecentListening(
     const event = listenEventFromResource(resource, eventKey, observedTimes[index] ?? startedAt);
     return env.DB.prepare(
       `INSERT OR IGNORE INTO listen_events
-        (event_key, track_id, resource_type, name, artist_name, album_name, duration_ms, genre_names_json, artwork_url, apple_url, source, observed_at, resource_hash)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'recently_played', ?, ?)`
+        (event_key, track_id, resource_type, name, artist_name, album_name, duration_ms, genre_names_json, artwork_url, apple_url, source, observed_at, resource_hash, timing_segment, poll_start_ms, poll_end_ms, batch_size)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'recently_played', ?, ?, ?, ?, ?, ?)`
     )
       .bind(
         event.eventKey,
@@ -138,7 +149,11 @@ async function collectRecentListening(
         event.artworkUrl,
         event.appleUrl,
         event.observedAt,
-        resourcesWithTimes[index]?.resourceHash ?? null
+        resourcesWithTimes[index]?.resourceHash ?? null,
+        continuous ? timingSegment : null,
+        continuous ? Date.parse(previousPollAt!) : null,
+        continuous ? Date.parse(startedAt) : null,
+        newlyObserved.length
       );
   });
   const stateStatements: D1PreparedStatement[] = [];
@@ -147,7 +162,7 @@ async function collectRecentListening(
   if (!diff.staleSnapshotIgnored && (resources.length || !previousFingerprints.length)) {
     stateStatements.push(env.DB.prepare(
       "INSERT INTO analytics_state (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP"
-    ).bind(RECENT_SNAPSHOT_STATE_KEY, JSON.stringify({ capturedAt: startedAt, fingerprints })));
+    ).bind(RECENT_SNAPSHOT_STATE_KEY, JSON.stringify({ capturedAt: startedAt, fingerprints, timingSegment })));
   }
   const updateCursor = Boolean(!diff.staleSnapshotIgnored && latestKey && latestKey !== previousCursor);
   if (updateCursor) {
@@ -157,6 +172,31 @@ async function collectRecentListening(
       ).bind("recent_cursor_event_key", latestKey)
     );
   }
+  const diagnostics = () => [
+    env.DB.prepare(
+      "INSERT INTO analytics_ingest_runs (source, fetched_count, inserted_count, skipped_count, started_at) VALUES ('recently_played', ?, ?, ?, ?)"
+    ).bind(resources.length, inserted, skipped, startedAt),
+    env.DB.prepare(
+      `UPDATE collector_runs SET status = 'succeeded', finished_at = ?, previous_poll_at = ?, poll_interval_ms = ?,
+       fetched_count = ?, inserted_count = ?, duplicate_event_count = ?, inferred_new_count = ?, overlap_count = ?,
+       initial_snapshot = ?, gap_detected = ? WHERE id = ?`
+    ).bind(
+      new Date().toISOString(),
+      previousPollAt,
+      pollIntervalMs,
+      resources.length,
+      inserted,
+      skipped,
+      diff.newCount,
+      diff.overlapCount,
+      Number(diff.initialSnapshot),
+      Number(diff.gapDetected),
+      runId
+    )
+  ];
+  // With no inserts the final counts are already known. Include diagnostics
+  // in the fenced transaction and avoid a separate D1 call on idle polls.
+  if (!insertStatements.length) stateStatements.push(...diagnostics());
   // D1 batch is transactional: do not advance the snapshot if any event or
   // payload insert fails. That allows the next poll to retry the same window.
   const results = await env.DB.batch([collectionFence(env.DB, runId, Date.now()), ...resourceStatements, ...insertStatements, ...stateStatements]);
@@ -164,14 +204,7 @@ async function collectRecentListening(
     if (result.meta.changes > 0) inserted += 1;
     else skipped += 1;
   }
-  await env.DB.batch([
-    env.DB.prepare(
-      "INSERT INTO analytics_ingest_runs (source, fetched_count, inserted_count, skipped_count, started_at) VALUES ('recently_played', ?, ?, ?, ?)"
-    ).bind(resources.length, inserted, skipped, startedAt),
-    env.DB.prepare(
-      "UPDATE collector_runs SET status = 'succeeded', finished_at = ?, inserted_count = ?, duplicate_event_count = ? WHERE id = ?"
-    ).bind(new Date().toISOString(), inserted, skipped, runId)
-  ]);
+  if (insertStatements.length) await env.DB.batch(diagnostics());
 
   return {
     source: "recently_played",
@@ -192,29 +225,34 @@ async function collectRecentListening(
 
 export async function recentListeningHistory(
   env: Env,
-  options: TimeframeOptions & { limit?: number; cursor?: string } = {}
+  options: TimeframeOptions & { limit?: number; cursor?: string; includePredictions?: boolean } = {}
 ): Promise<RecentListeningHistory> {
   const cursor = decodeHistoryCursor(options.cursor);
   // A cursor carries the original resolved bounds so rolling presets do not
   // shift between pages and accidentally skip or repeat events.
-  const window = cursor?.timeframe ?? resolveTimeframe(options);
+  const includePredictions = cursor ? cursor.includePredictions === true : options.includePredictions === true;
+  const window = cursor ? { ...cursor.timeframe, observations: false } : { ...resolveTimeframe(options), highConfidenceOnly: options.highConfidenceOnly === true };
   const limit = Math.max(1, Math.min(options.limit ?? HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT));
+  const cte = scoredEventsCte(window);
   const where = buildWindowWhere(window, undefined, cursor);
   const rowsStatement = env.DB.prepare(
-    `SELECT id, track_id, resource_type, name, artist_name, album_name, duration_ms, genre_names_json, artwork_url, apple_url, observed_at
-     FROM listen_events
+    `${cte.cte}${includePredictions ? priorTrackEvidence : ""}
+     SELECT ${includePredictions ? "prior_samples, prior_plays," : ""} id, track_id, resource_type, name, artist_name, album_name, duration_ms,
+       effective_duration_ms, listened_ratio, is_counted_play, is_counted_listen_time, play_status, evidence, min_ms, max_ms, session_end, batch_size,
+       genre_names_json, artwork_url, apple_url, observed_at
+     FROM ${includePredictions ? "prior_evidence" : "listen_metrics"}
      WHERE ${where.clause}
      ORDER BY observed_at DESC, id DESC
      LIMIT ?`
-  ).bind(...where.values, limit + 1);
+  ).bind(...cte.values, ...where.values, limit + 1);
   const firstStatement = env.DB.prepare(
-    "SELECT observed_at FROM listen_events ORDER BY observed_at ASC, id ASC LIMIT 1"
+    "SELECT observed_at FROM listen_events WHERE suppressed_reason IS NULL ORDER BY observed_at ASC, id DESC LIMIT 1"
   );
   const statements = [rowsStatement, firstStatement];
   if (!cursor) {
     const countWhere = buildWindowWhere(window);
     statements.push(
-      env.DB.prepare(`SELECT COUNT(*) AS count FROM listen_events WHERE ${countWhere.clause}`).bind(...countWhere.values)
+      env.DB.prepare(`SELECT COUNT(*) AS count FROM listen_events WHERE suppressed_reason IS NULL AND ${countWhere.clause}`).bind(...countWhere.values)
     );
   }
   const results = await env.DB.batch<Record<string, unknown>>(statements);
@@ -225,7 +263,7 @@ export async function recentListeningHistory(
   const rows = hasMore ? fetched.slice(0, limit) : fetched;
   const last = rows.at(-1);
   const nextCursor = hasMore && last
-    ? encodeHistoryCursor({ observedAt: last.observed_at, id: last.id, timeframe: window })
+    ? encodeHistoryCursor({ observedAt: last.observed_at, id: last.id, timeframe: window, includePredictions })
     : undefined;
   return {
     source: "cloudflare_d1_observed_history",
@@ -249,49 +287,73 @@ export async function recentListeningHistory(
 }
 
 export async function listeningSummary(env: Env, options: TimeframeOptions = {}): Promise<ListeningSummary> {
-  const window = resolveTimeframe(options);
+  const window = { ...resolveTimeframe(options), highConfidenceOnly: options.highConfidenceOnly === true };
   const statements = [
     windowStatement(env, `SELECT COUNT(*) AS plays,
-      COALESCE(SUM(duration_ms), 0) AS duration_ms,
       COUNT(DISTINCT track_id) AS unique_tracks,
       COUNT(DISTINCT artist_name) AS unique_artists,
-      COUNT(DISTINCT album_name) AS unique_albums,
+      COUNT(DISTINCT album_name) AS unique_albums
+      FROM listen_metrics`, window, "AND is_counted_play = 1"),
+    windowStatement(env, `SELECT COUNT(*) AS observed_events,
+      COUNT(*) FILTER (WHERE evidence = 'high_confidence') AS high_events,
+      COUNT(*) FILTER (WHERE evidence = 'probable') AS probable_events,
+      COUNT(*) FILTER (WHERE play_status = 'skipped_unspecified') AS unspecified_skips,
+      COUNT(*) FILTER (WHERE play_status = 'unknown') AS unknown_events,
+      COUNT(*) FILTER (WHERE play_status = 'pending') AS pending_events,
+      COALESCE(SUM(effective_duration_ms), 0) AS duration_ms,
+      COALESCE(SUM(CASE WHEN is_counted_play = 0 THEN 1 ELSE 0 END), 0) AS skipped_tracks,
+      COALESCE(SUM(CASE WHEN play_status = 'skipped_early' THEN 1 ELSE 0 END), 0) AS early_skips,
+      COALESCE(SUM(CASE WHEN play_status = 'skipped_partial' THEN 1 ELSE 0 END), 0) AS partial_skips,
       MIN(observed_at) AS first_observed_at,
       MAX(observed_at) AS last_observed_at
-      FROM listen_events`, window),
+      FROM listen_metrics`, window),
     rankedStatement(env, "tracks", window, 10),
     rankedStatement(env, "artists", window, 10),
     rankedStatement(env, "albums", window, 10),
     rankedStatement(env, "genres", window, 10),
     windowStatement(env, `SELECT id, track_id, resource_type, name, artist_name, album_name, duration_ms,
+      effective_duration_ms, listened_ratio, is_counted_play, is_counted_listen_time, play_status, evidence, min_ms, max_ms, session_end, batch_size,
       genre_names_json, artwork_url, apple_url, observed_at
-      FROM listen_events`, window, "ORDER BY observed_at DESC, id DESC LIMIT 10")
+      FROM listen_metrics`, window, "ORDER BY observed_at DESC, id DESC LIMIT 10")
   ];
   const results = await env.DB.batch<Record<string, unknown>>(statements);
-  const totals = (results[0]?.results?.[0] ?? {}) as TotalsRow;
-  const totalPlays = Number(totals.plays ?? 0);
+  const playTotals = (results[0]?.results?.[0] ?? {}) as TotalsRow;
+  const windowTotals = (results[1]?.results?.[0] ?? {}) as TotalsRow;
+  const totalPlays = Number(playTotals.plays ?? 0);
   return {
     timeframe: serializeTimeframe(window),
     coverage: {
       eventCount: totalPlays,
-      firstObservedAt: stringOrUndefined(totals.first_observed_at),
-      lastObservedAt: stringOrUndefined(totals.last_observed_at),
+      observedEvents: Number(windowTotals.observed_events ?? 0),
+      skippedTracks: Number(windowTotals.skipped_tracks ?? 0),
+      firstObservedAt: stringOrUndefined(windowTotals.first_observed_at),
+      lastObservedAt: stringOrUndefined(windowTotals.last_observed_at),
       isCompletePeriod: false,
       retention: "indefinite",
       note: summaryCoverageNote()
     },
     totals: {
       plays: totalPlays,
-      listeningMinutes: Math.round(Number(totals.duration_ms ?? 0) / 60000),
-      uniqueTracks: Number(totals.unique_tracks ?? 0),
-      uniqueArtists: Number(totals.unique_artists ?? 0),
-      uniqueAlbums: Number(totals.unique_albums ?? 0)
+      highConfidenceEvents: Number(windowTotals.high_events ?? 0),
+      probableEvents: Number(windowTotals.probable_events ?? 0),
+      unspecifiedSkips: Number(windowTotals.unspecified_skips ?? 0),
+      unknownEvents: Number(windowTotals.unknown_events ?? 0),
+      pendingEvents: Number(windowTotals.pending_events ?? 0),
+      unscoredEvents: Number(windowTotals.unknown_events ?? 0) + Number(windowTotals.pending_events ?? 0),
+      listeningMinutes: Math.round(Number(windowTotals.duration_ms ?? 0) / 60000),
+      uniqueTracks: Number(playTotals.unique_tracks ?? 0),
+      uniqueArtists: Number(playTotals.unique_artists ?? 0),
+      uniqueAlbums: Number(playTotals.unique_albums ?? 0),
+      skippedTracks: Number(windowTotals.skipped_tracks ?? 0),
+      earlySkipsUnder25Percent: Number(windowTotals.early_skips ?? 0),
+      partialSkips25To50Percent: Number(windowTotals.partial_skips ?? 0),
+      observedEvents: Number(windowTotals.observed_events ?? 0)
     },
-    topTracks: rankedRows(results[1], totalPlays, 'tracks'),
-    topArtists: rankedRows(results[2], totalPlays, 'artists'),
-    topAlbums: await enrichAlbumRankings(env, rankedRows(results[3], totalPlays, 'albums')),
-    topGenres: rankedRows(results[4], totalPlays, 'genres'),
-    recentTracks: ((results[5]?.results ?? []) as unknown as ListenEventRow[]).map(rowToTrack)
+    topTracks: rankedRows(results[2], totalPlays, 'tracks'),
+    topArtists: rankedRows(results[3], totalPlays, 'artists'),
+    topAlbums: await enrichAlbumRankings(env, rankedRows(results[4], totalPlays, 'albums')),
+    topGenres: rankedRows(results[5], totalPlays, 'genres'),
+    recentTracks: ((results[6]?.results ?? []) as unknown as ListenEventRow[]).map(rowToTrack)
   };
 }
 
@@ -355,13 +417,18 @@ export async function topListeningStats(
   env: Env,
   options: TimeframeOptions,
   kind: TopKind,
-  limit: number
+  limit: number,
+  metric: "estimated_plays" | "observations" = "estimated_plays"
 ): Promise<TopStatsResult> {
-  const window = resolveTimeframe(options);
+  const observations = metric === "observations";
+  if (observations && options.highConfidenceOnly) throw new Error("Choose estimated_plays for highConfidenceOnly.");
+  const window = { observations, ...resolveTimeframe(options), highConfidenceOnly: options.highConfidenceOnly === true };
   const capped = Math.max(1, Math.min(limit, 50));
   const totalsStatement = windowStatement(
     env,
-    "SELECT COUNT(*) AS plays, MIN(observed_at) AS first_observed_at, MAX(observed_at) AS last_observed_at FROM listen_events",
+    `SELECT COUNT(*) AS observed_events, COUNT(*) FILTER (WHERE is_counted_play = 1) AS plays,
+       COUNT(*) FILTER (WHERE is_counted_play = 0) AS skipped_tracks,
+       MIN(observed_at) AS first_observed_at, MAX(observed_at) AS last_observed_at FROM listen_metrics`,
     window
   );
   const results = await env.DB.batch<Record<string, unknown>>([
@@ -370,17 +437,22 @@ export async function topListeningStats(
   ]);
   const totals = (results[0]?.results?.[0] ?? {}) as TotalsRow;
   const totalPlays = Number(totals.plays ?? 0);
+  const ranked = rankedRows(results[1], totalPlays, kind);
+  const items = kind === 'albums' ? await enrichAlbumRankings(env, ranked) : ranked;
   return {
+    metric,
     kind,
     timeframe: serializeTimeframe(window),
-    items: kind === 'albums' ? await enrichAlbumRankings(env, rankedRows(results[1], totalPlays, kind)) : rankedRows(results[1], totalPlays, kind),
+    items: observations ? items.map(({plays, listeningMinutes, ...item}) => ({...item, observations: plays})) : items,
     coverage: {
       eventCount: totalPlays,
+      observedEvents: Number(totals.observed_events ?? 0),
+      skippedTracks: observations ? undefined : Number(totals.skipped_tracks ?? 0),
       firstObservedAt: stringOrUndefined(totals.first_observed_at),
       lastObservedAt: stringOrUndefined(totals.last_observed_at),
       isCompletePeriod: false,
       retention: "indefinite",
-      note: summaryCoverageNote()
+      note: observations ? "Counts all unsuppressed observations, including older history without timing evidence. Completion and listening time are unknown." : summaryCoverageNote()
     }
   };
 }
@@ -435,6 +507,18 @@ interface ListenEventRow {
   artist_name: string | null;
   album_name: string | null;
   duration_ms: number | null;
+  effective_duration_ms?: number | null;
+  prior_samples?: number;
+  prior_plays?: number;
+  min_ms?: number | null;
+  max_ms?: number | null;
+  session_end?: number;
+  batch_size?: number;
+  evidence?: string;
+  listened_ratio?: number | null;
+  is_counted_play?: number | null;
+  is_counted_listen_time?: number | null;
+  play_status?: string | null;
   genre_names_json: string | null;
   artwork_url: string | null;
   apple_url: string | null;
@@ -452,6 +536,12 @@ interface IngestRunRow {
 
 interface TotalsRow extends Record<string, unknown> {
   plays?: number;
+  unknown_events?: number;
+  pending_events?: number;
+  observed_events?: number;
+  skipped_tracks?: number;
+  early_skips?: number;
+  partial_skips?: number;
   duration_ms?: number;
   unique_tracks?: number;
   unique_artists?: number;
@@ -521,6 +611,16 @@ interface ListeningSummary {
     uniqueTracks: number;
     uniqueArtists: number;
     uniqueAlbums: number;
+    skippedTracks?: number;
+    highConfidenceEvents: number;
+    probableEvents: number;
+    unspecifiedSkips: number;
+    unknownEvents: number;
+    pendingEvents: number;
+    unscoredEvents: number;
+    earlySkipsUnder25Percent?: number;
+    partialSkips25To50Percent?: number;
+    observedEvents?: number;
   };
   topTracks: RankedItem[];
   topArtists: RankedItem[];
@@ -531,6 +631,8 @@ interface ListeningSummary {
 
 interface SummaryCoverage {
   eventCount: number;
+  observedEvents?: number;
+  skippedTracks?: number;
   firstObservedAt?: string;
   lastObservedAt?: string;
   isCompletePeriod: boolean;
@@ -571,9 +673,10 @@ interface ReplayRankedItem {
 }
 
 interface TopStatsResult {
+  metric: "observations" | "estimated_plays";
   kind: TopKind;
   timeframe: ReturnType<typeof serializeTimeframe>;
-  items: RankedItem[];
+  items: (RankedItem | (Omit<RankedItem, "plays" | "listeningMinutes"> & { observations: number }))[];
   coverage: SummaryCoverage;
 }
 
@@ -638,41 +741,74 @@ function windowStatement(
   alias?: string,
   extraValues: unknown[] = []
 ): D1PreparedStatement {
+  const cte = scoredEventsCte(window);
   const where = buildWindowWhere(window, alias);
-  return env.DB.prepare(`${select} WHERE ${where.clause} ${suffix}`).bind(...where.values, ...extraValues);
+  return env.DB.prepare(`${cte.cte} ${select} WHERE ${where.clause} ${suffix}`).bind(...cte.values, ...where.values, ...extraValues);
 }
 
 function rankedStatement(env: Env, kind: TopKind, window: ResolvedTimeframe, limit: number): D1PreparedStatement {
   if (kind === "genres") {
+    const cte = scoredEventsCte(window);
     const where = buildWindowWhere(window, "e");
     return env.DB.prepare(
-      `SELECT CAST(j.value AS TEXT) AS key, COUNT(*) AS plays, COALESCE(SUM(e.duration_ms), 0) AS duration_ms
-       FROM listen_events e, json_each(COALESCE(e.genre_names_json, '[]')) j
-       WHERE ${where.clause} AND CAST(j.value AS TEXT) <> '' AND lower(CAST(j.value AS TEXT)) <> 'music'
+      `${cte.cte}
+       SELECT CAST(j.value AS TEXT) AS key, COUNT(*) AS plays, COALESCE(SUM(e.effective_duration_ms), 0) AS duration_ms
+       FROM listen_metrics e, json_each(COALESCE(e.genre_names_json, '[]')) j
+       WHERE ${where.clause} AND e.is_counted_play = 1 AND CAST(j.value AS TEXT) <> '' AND lower(CAST(j.value AS TEXT)) <> 'music'
        GROUP BY CAST(j.value AS TEXT)
        ORDER BY plays DESC, duration_ms DESC, key ASC
        LIMIT ?`
-    ).bind(...where.values, limit);
+    ).bind(...cte.values, ...where.values, limit);
+  }
+  const nonNull = kind === "artists" ? "AND is_counted_play = 1 AND artist_name IS NOT NULL" : kind === "albums" ? "AND is_counted_play = 1 AND album_name IS NOT NULL" : "AND is_counted_play = 1";
+  const groupBy = kind === "tracks" ? "track_id" : kind === "artists" ? "artist_name" : "album_name, artist_name";
+  if (kind === "albums") {
+    const cte = scoredEventsCte(window);
+    const where = buildWindowWhere(window);
+    return env.DB.prepare(
+      `${cte.cte}
+       SELECT
+         grouped.key,
+         grouped.plays,
+         grouped.duration_ms,
+         grouped.album_name,
+         grouped.artist_name,
+         grouped.artwork_url,
+         grouped.album_source_url,
+         COALESCE(
+           grouped.direct_catalog_song_id,
+           (SELECT json_extract(v.raw_json, '$.attributes.playParams.catalogId') FROM track_resource_versions v WHERE v.resource_hash = grouped.sample_resource_hash)
+         ) AS catalog_song_id
+       FROM (
+         SELECT
+           album_name || '||' || COALESCE(artist_name, '') AS key,
+           COUNT(*) AS plays,
+           COALESCE(SUM(effective_duration_ms), 0) AS duration_ms,
+           MAX(album_name) AS album_name,
+           MAX(artist_name) AS artist_name,
+           MAX(artwork_url) AS artwork_url,
+           MAX(apple_url) AS album_source_url,
+           MAX(COALESCE(
+             CASE WHEN resource_type = 'songs' AND track_id <> '' AND track_id NOT GLOB '*[^0-9]*' THEN track_id END,
+             json_extract(raw_json, '$.attributes.playParams.catalogId')
+           )) AS direct_catalog_song_id,
+           MAX(resource_hash) AS sample_resource_hash
+         FROM listen_metrics
+         WHERE ${where.clause} ${nonNull}
+         GROUP BY ${groupBy}
+         ORDER BY plays DESC, duration_ms DESC, key ASC
+         LIMIT ?
+       ) grouped`
+    ).bind(...cte.values, ...where.values, limit);
   }
   const select = kind === "tracks"
-    ? `SELECT track_id AS key, COUNT(*) AS plays, COALESCE(SUM(duration_ms), 0) AS duration_ms,
+    ? `SELECT track_id AS key, COUNT(*) AS plays, COALESCE(SUM(effective_duration_ms), 0) AS duration_ms,
        track_id, MAX(name) AS name, MAX(artist_name) AS artist_name, MAX(album_name) AS album_name,
        MAX(artwork_url) AS artwork_url, MAX(apple_url) AS apple_url
-       FROM listen_events`
-    : kind === "artists"
-      ? `SELECT artist_name AS key, COUNT(*) AS plays, COALESCE(SUM(duration_ms), 0) AS duration_ms,
-         MAX(artist_name) AS artist_name
-         FROM listen_events`
-      : `SELECT album_name || '||' || COALESCE(artist_name, '') AS key,
-         COUNT(*) AS plays, COALESCE(SUM(duration_ms), 0) AS duration_ms,
-         MAX(album_name) AS album_name, MAX(artist_name) AS artist_name, MAX(artwork_url) AS artwork_url,
-         MAX(apple_url) AS album_source_url,
-         MAX(COALESCE(json_extract(raw_json, '$.attributes.playParams.catalogId'),
-           (SELECT json_extract(v.raw_json, '$.attributes.playParams.catalogId') FROM track_resource_versions v WHERE v.resource_hash = listen_events.resource_hash),
-           CASE WHEN resource_type = 'songs' AND track_id <> '' AND track_id NOT GLOB '*[^0-9]*' THEN track_id END)) AS catalog_song_id
-         FROM listen_events`;
-  const nonNull = kind === "artists" ? "AND artist_name IS NOT NULL" : kind === "albums" ? "AND album_name IS NOT NULL" : "";
-  const groupBy = kind === "tracks" ? "track_id" : kind === "artists" ? "artist_name" : "album_name, artist_name";
+       FROM listen_metrics`
+    : `SELECT artist_name AS key, COUNT(*) AS plays, COALESCE(SUM(effective_duration_ms), 0) AS duration_ms,
+       MAX(artist_name) AS artist_name
+       FROM listen_metrics`;
   return windowStatement(
     env,
     select,
@@ -753,6 +889,7 @@ async function enrichAlbumRankings(env: Env, items: RankedItem[]): Promise<Ranke
 
 function serializeTimeframe(window: ResolvedTimeframe) {
   return {
+    highConfidenceOnly: window.highConfidenceOnly === true,
     asOf: window.asOf,
     mode: window.mode,
     preset: window.preset,
@@ -783,12 +920,25 @@ function listenEventFromResource(resource: AppleResource, key: string, observedA
 }
 
 function rowToTrack(row: ListenEventRow): Record<string, unknown> {
+  const ratio = typeof row.listened_ratio === "number" ? Number(row.listened_ratio.toFixed(3)) : null;
   return {
     id: row.track_id,
     name: row.name,
     artistName: row.artist_name,
     albumName: row.album_name,
     durationInMillis: row.duration_ms,
+    effectiveDurationInMillis: row.effective_duration_ms ?? null,
+    estimatedListenedRatio: ratio,
+    estimatedListenedPercent: ratio === null ? null : Math.round(ratio * 100),
+    ...(row.play_status === "unknown" && row.prior_samples && row.prior_samples >= 5
+      ? { prediction: predictPlay(row.prior_samples, row.prior_plays ?? 0) } : {}),
+    evidence: row.evidence ?? "unknown",
+    estimatedRangeMs: row.min_ms == null ? null : { min: row.min_ms, max: row.max_ms },
+    sessionEndLikely: Boolean(row.session_end),
+    observationBatchSize: row.batch_size ?? null,
+    playStatus: row.play_status ?? "unknown",
+    countedAsPlay: row.is_counted_play !== undefined && row.is_counted_play !== null ? Boolean(row.is_counted_play) : null,
+    countedTowardsListeningTime: row.is_counted_listen_time !== undefined && row.is_counted_listen_time !== null ? Boolean(row.is_counted_listen_time) : null,
     artworkUrl: row.artwork_url,
     url: row.apple_url,
     observedAt: row.observed_at,
@@ -836,11 +986,6 @@ function walkMetricValues(value: unknown, path: string, interesting: RegExp, met
   }
 }
 
-async function getAnalyticsState(env: Env, key: string): Promise<string | undefined> {
-  const row = await env.DB.prepare("SELECT value FROM analytics_state WHERE key = ?").bind(key).first<{ value: string }>();
-  return row?.value;
-}
-
 async function snapshotTransitionId(
   previousCapturedAt: string | undefined,
   previous: string[],
@@ -862,11 +1007,11 @@ async function sha256Hex(value: string): Promise<string> {
 }
 
 function coverageNote(): string {
-  return "This collector reads a 30-track Apple recently played window without actual play timestamps. It keeps every newly observed event indefinitely; observedAt is synthesized from polling intervals and must not be used to infer individual song skips. Initial snapshots have no known play-time bounds. Collection cannot backfill earlier activity, and a replaced window can lose coverage.";
+  return "Unknown and pending observations are unscored. This collector reads a 30-track Apple recently played window and retains every newly observed event indefinitely. Plays require at least 50% estimated track completion; listening time includes tracks with at least 25% estimated completion weighted by the percentage listened. Initial snapshots have no known play-time bounds, collection cannot backfill earlier activity, and a replaced window can lose coverage.";
 }
 
 function summaryCoverageNote(): string {
-  return "Observed-only indefinite ledger from Apple Music recently played. This is not a complete historical Apple Music total: collection begins when the collector starts, timestamps are estimated, and polling gaps remain possible. Use apple_music_replay_summary for official latest-year rankings and only the totals Apple explicitly supplies. Counts are live snapshots; asOf aligns query bounds, not an immutable database snapshot.";
+  return "For older history without timing evidence use apple_music_top_stats with metric observations. Ranges assume timely reporting and continuous playback. Ambiguous batches and long idle gaps are unscored. Unspecified skips contribute no minutes. Unknown and pending observations contribute neither plays, skips nor minutes. Observed-only indefinite ledger from Apple Music recently played. Plays and rankings require at least 50% estimated track completion; total listening minutes include tracks with at least 25% estimated completion weighted by the percentage of the song listened to. Use apple_music_replay_summary for official latest-year rankings and only the totals Apple explicitly supplies. Counts are live snapshots; asOf aligns query bounds, not an immutable database snapshot.";
 }
 
 function chunk<T>(values: T[], size: number): T[][] {

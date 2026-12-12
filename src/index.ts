@@ -98,6 +98,8 @@ async function getOAuthProvider(): Promise<OAuthProvider<Env>> {
 });
 }
 
+let d1QuotaBackoffUntilMs = 0;
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const path = new URL(request.url).pathname;
@@ -114,10 +116,11 @@ export default {
       return;
     }
     if (env.COLLECTOR_ACTIVE === 'false') return;
+    if (Date.now() < d1QuotaBackoffUntilMs) return;
     ctx.waitUntil(
-      Promise.all([
-        refreshRecentListeningAnalytics(env, { limit: 30, trigger: "scheduled" }),
-        (async () => {
+      (async () => {
+        try {
+          await refreshRecentListeningAnalytics(env, { limit: 30, trigger: "scheduled" });
           if (await claimScheduledMaintenance(env.DB)) {
             await Promise.all([
               getOAuthProvider().then(provider => provider.purgeExpiredData(env, { batchSize: 10 })),
@@ -127,8 +130,15 @@ export default {
               env.DB.prepare('DELETE FROM catalog_cache WHERE expires_at_ms < ?').bind(Date.now()).run()
             ]);
           }
-        })()
-      ]).then(() => undefined)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (/exceeded D1's free tier daily/i.test(message)) {
+            const now = new Date();
+            d1QuotaBackoffUntilMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+          }
+          throw error;
+        }
+      })()
     );
   }
 } satisfies ExportedHandler<Env>;

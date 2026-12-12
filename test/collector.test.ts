@@ -21,7 +21,7 @@ const { AppleMusicApi } = await import("../src/apple.ts");
 
 function database() {
   const sqlite = new DatabaseSync(":memory:");
-  for (const migration of ["0001_init", "0002_listening_analytics", "0003_indefinite_history", "0004_resource_versions", "0005_generic_audit_log", "0006_collector_diagnostics", "0007_collector_control", "0008_efficient_maintenance", "0009_migration_archive", "0010_catalog_cache", "0011_skip_and_rollback_detection"]) {
+  for (const migration of ["0001_init", "0002_listening_analytics", "0003_indefinite_history", "0004_resource_versions", "0005_generic_audit_log", "0006_collector_diagnostics", "0007_collector_control", "0008_efficient_maintenance", "0009_migration_archive", "0010_catalog_cache", "0011_skip_and_rollback_detection", "0012_timing_evidence"]) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}.sql`, import.meta.url), "utf8"));
   }
   let failEventInsert = false;
@@ -50,7 +50,7 @@ function database() {
   function execute(statement: any) {
     if (failEventInsert && statement.sql.includes("INSERT OR IGNORE INTO listen_events")) throw new Error("simulated storage failure");
     const prepared = sqlite.prepare(statement.sql);
-    if (/^SELECT/i.test(statement.sql)) return { results: prepared.all(...statement.values), meta: { changes: 0 } };
+    if (/^(SELECT|WITH)/i.test(statement.sql)) return { results: prepared.all(...statement.values), meta: { changes: 0 } };
     const result = prepared.run(...statement.values);
     return { results: [], meta: { changes: result.changes } };
   }
@@ -73,7 +73,13 @@ test("collector records empty and successful scheduled polls with a complete sna
   assert.equal(initial.inserted, 30);
   assert.equal(initial.initialSnapshot, true);
   assert.equal(initial.latestCursorUpdated, true);
+  const digest = t.mock.method(crypto.subtle, "digest", () => assert.fail("unchanged poll hashed a snapshot"));
+  const batch = t.mock.method(env.DB, "batch");
   const unchanged = await refreshRecentListeningAnalytics(env);
+  assert.equal(batch.mock.callCount(), 1);
+  assert.equal(sqlite.prepare("SELECT status FROM collector_runs WHERE id = ?").get(unchanged.runId)!.status, "succeeded");
+  digest.mock.restore();
+  batch.mock.restore();
   assert.equal(unchanged.inserted, 0);
   assert.equal(unchanged.overlapItems, 30);
   assert.equal(unchanged.latestCursorUpdated, false);
@@ -235,4 +241,42 @@ test('a missing lease row prevents history and snapshot writes', async (t) => {
   for (const table of ['listen_events', 'track_resource_versions', 'analytics_state']) {
     assert.equal(sqlite.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()!.n, 0);
   }
+});
+
+test('healthy polls bound batch skips while initial snapshots and outages stay unknown', async t => {
+  const {sqlite,env}=database();
+  t.after(()=>sqlite.close());
+  env.COLLECTOR_POLL_INTERVAL_SECONDS='60';
+  t.mock.timers.enable({apis:['Date'], now: Date.UTC(2026,0,10)});
+  const {listeningSummary}=await import('../src/analytics.ts');
+  let response=tracks('initial',30);
+  t.mock.method(AppleMusicApi.prototype,'recentlyPlayed',async()=>response);
+  const poll=async(prefix:string,count:number,elapsed=60000)=>{
+    t.mock.timers.tick(elapsed);
+    response=[...tracks(prefix,count),...response].slice(0,30);
+    await refreshRecentListeningAnalytics(env);
+  };
+  const summary=()=>listeningSummary(env,{preset:'all_time',asOf:new Date().toISOString()});
+  await refreshRecentListeningAnalytics(env);
+  const initial=await summary();
+  assert.equal(initial.totals.unknownEvents,30);
+  assert.equal(initial.totals.skippedTracks,0);
+  assert.equal(initial.totals.plays,0);
+  await poll('single',1);
+  await poll('unchanged',0);
+  await poll('next',1);
+  const healthy=await summary();
+  assert.equal(healthy.totals.plays,1);
+  assert.equal(healthy.totals.pendingEvents,1);
+  await poll('batch',2);
+  await poll('before-outage',1);
+  await poll('late',0,180000);
+  await poll('after-outage',1);
+  await poll('replaced',30);
+  const final=await summary();
+  assert.equal(final.totals.observedEvents,66);
+  assert.equal(final.totals.unknownEvents,64);
+  assert.equal(final.totals.unspecifiedSkips,1);
+  assert.equal(final.totals.plays,1);
+  assert.equal(final.totals.skippedTracks,1);
 });

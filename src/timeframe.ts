@@ -14,6 +14,7 @@ export const timeframePresetValues = [
 export type TimeframePreset = (typeof timeframePresetValues)[number];
 
 export interface TimeframeOptions {
+  highConfidenceOnly?: boolean;
   asOf?: string;
   preset?: TimeframePreset;
   start?: string;
@@ -22,6 +23,7 @@ export interface TimeframeOptions {
 }
 
 export interface ResolvedTimeframe {
+  highConfidenceOnly?: boolean;
   asOf?: string;
   mode: "preset" | "custom";
   preset?: TimeframePreset;

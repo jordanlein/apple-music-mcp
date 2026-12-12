@@ -4,12 +4,14 @@ import type { ResolvedTimeframe } from "./timeframe";
 export const RECENTLY_PLAYED_LIMIT = 30;
 
 export interface HistoryCursor {
+  includePredictions?: boolean;
   observedAt: string;
   id: number;
   timeframe: ResolvedTimeframe;
 }
 
 export interface RecentSnapshotState {
+  timingSegment?: string;
   capturedAt: string;
   fingerprints: string[];
 }
@@ -119,6 +121,7 @@ export function parseRecentSnapshot(value: string | undefined): RecentSnapshotSt
       return undefined;
     }
     return {
+      ...(typeof parsed.timingSegment === "string" ? { timingSegment: parsed.timingSegment } : {}),
       capturedAt: parsed.capturedAt,
       fingerprints: parsed.fingerprints
     };
@@ -166,6 +169,7 @@ export function decodeHistoryCursor(value: string | undefined): HistoryCursor | 
     return {
       observedAt: parsed.observedAt,
       id: parsed.id as number,
+      ...(parsed.includePredictions === true ? {includePredictions: true} : {}),
       timeframe: parsed.timeframe as ResolvedTimeframe
     };
   } catch {
