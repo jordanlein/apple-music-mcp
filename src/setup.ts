@@ -85,7 +85,7 @@ export async function setupPage(request: Request, env: Env): Promise<Response> {
       "default-src 'none'",
       `script-src 'nonce-${nonce}' https://js-cdn.music.apple.com`,
       `style-src 'nonce-${nonce}'`,
-      "connect-src 'self' https://*.music.apple.com",
+      "connect-src 'self' https://*.music.apple.com https://*.itunes.apple.com",
       "frame-src https://*.music.apple.com",
       "img-src data: https://*.apple.com https://*.mzstatic.com",
       "frame-ancestors 'none'",
@@ -93,6 +93,10 @@ export async function setupPage(request: Request, env: Env): Promise<Response> {
       "form-action 'self'"
     ].join("; ")
   }));
+  // Apple's authorize.music.apple.com popup checks document.referrer's origin
+  // before storing the opener's callback target in sessionStorage ("ac").
+  // With `no-referrer`, clicking Allow silently drops the postMessage callback.
+  headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
   if (setSessionCookie) headers.set("Set-Cookie", setupSessionCookie(sessionToken, url.protocol === "https:"));
 
   return new Response(`<!doctype html>
@@ -120,15 +124,31 @@ export async function setupPage(request: Request, env: Env): Promise<Response> {
   </main>
   <script nonce="${nonce}">
     const status = document.getElementById("status");
-    document.getElementById("connect").addEventListener("click", async () => {
+    const button = document.getElementById("connect");
+    const musicConfig = {
+      developerToken: ${scriptJson(developerToken)},
+      app: { name: "Apple Music MCP", build: "0.1.0" },
+      storefrontId: ${scriptJson(env.APPLE_STOREFRONT ?? "us")}
+    };
+    let musicReady = false;
+    function initMusicKit() {
+      if (musicReady || typeof MusicKit === "undefined") return;
+      musicReady = true;
+      MusicKit.configure(musicConfig);
+      MusicKit.getInstance().unauthorize().catch(() => {});
+    }
+    document.addEventListener("musickitloaded", initMusicKit);
+    initMusicKit();
+    button.addEventListener("click", async () => {
       try {
+        initMusicKit();
+        if (typeof MusicKit === "undefined") {
+          throw new Error("Apple MusicKit failed to load. Check content blockers and reload.");
+        }
         status.textContent = "Opening Apple Music authorization...";
-        await MusicKit.configure({
-          developerToken: ${scriptJson(developerToken)},
-          app: { name: "Apple Music MCP", build: "0.1.0" },
-          storefrontId: ${scriptJson(env.APPLE_STOREFRONT ?? "us")}
-        });
         const token = await MusicKit.getInstance().authorize();
+        if (!token) throw new Error("Apple Music authorization did not return a token.");
+        status.textContent = "Saving Apple Music token...";
         const response = await fetch("/auth/apple/token", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
